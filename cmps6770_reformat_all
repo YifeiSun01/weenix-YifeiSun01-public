@@ -1,0 +1,4 @@
+#!/bin/bash
+
+echo "reformatting all *.c *.h files"
+./cmps6770_reformat $(find -regex '.*/.*\.\(c\|h\)$')
