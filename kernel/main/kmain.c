@@ -159,10 +159,29 @@ static void *initproc_run(long arg1, void *arg2)
     make_devices();
 #endif
 
-    NOT_YET_IMPLEMENTED("PROCS: initproc_run");
+#ifdef __DRIVERS__
+    /*
+     * Start one kshell per terminal.
+     * Each kshell runs as its own process.
+     */
+    for (long i = 0; i < __NTERMS__; i++)
+    {
+        kshell_proc_run(i);
+    }
+#endif
+
+    /*
+     * Wait for all children of init to exit before shutting down.
+     */
+    while (do_waitpid(-1, NULL, 0) > 0)
+        ;
+
+    initproc_finish();
 
     return NULL;
 }
+
+
 
 /*
  * Sets up the initial process and prepares it to run.
@@ -178,8 +197,25 @@ static void *initproc_run(long arg1, void *arg2)
  */
 void initproc_start()
 {
-    NOT_YET_IMPLEMENTED("PROCS: initproc_start");
+    proc_t *p = proc_create("init");
+    KASSERT(p);
+
+    kthread_t *t = kthread_create(p, initproc_run, 0, NULL);
+    KASSERT(t);
+
+    sched_make_runnable(t);
+
+    /*
+     * Start the scheduler by switching into the core's scheduler context.
+     * This call does not return.
+     */
+    context_make_active(&curcore.kc_ctx);
+
+    panic("initproc_start returned!\n");
 }
+
+
+
 
 void initproc_finish()
 {

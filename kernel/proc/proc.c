@@ -174,8 +174,134 @@ proc_t *proc_lookup(pid_t pid)
  */
 proc_t *proc_create(const char *name)
 {
-    NOT_YET_IMPLEMENTED("PROCS: proc_create");
-    return NULL;
+    KASSERT(name);
+
+    pid_t pid = _proc_getid();
+    if (pid < 0)
+    {
+        return NULL;
+    }
+
+    proc_t *proc = slab_obj_alloc(proc_allocator);
+    if (!proc)
+    {
+        return NULL;
+    }
+    memset(proc, 0, sizeof(*proc));
+
+    /* Basic fields */
+    proc->p_pid = pid;
+    proc->p_status = 0;
+    proc->p_state = PROC_RUNNING;
+
+    /* Lists */
+    list_init(&proc->p_threads);
+    list_init(&proc->p_children);
+    list_link_init(&proc->p_list_link);
+    list_link_init(&proc->p_child_link);
+
+    /* Parent */
+    proc->p_pproc = curproc;
+
+    /* Wait queue */
+    sched_queue_init(&proc->p_wait);
+
+    /* Name */
+    strncpy(proc->p_name, name, PROC_NAME_LEN);
+    proc->p_name[PROC_NAME_LEN - 1] = '\0';
+
+    /* Page table */
+    proc->p_pml4 = pt_create();
+    if (!proc->p_pml4)
+    {
+        slab_obj_free(proc_allocator, proc);
+        return NULL;
+    }
+
+#ifdef __VFS__
+    /* Inherit open files (refcounted) */
+    for (int fd = 0; fd < NFILES; fd++)
+    {
+        proc->p_files[fd] = NULL;
+        if (curproc && curproc->p_files[fd])
+        {
+            proc->p_files[fd] = curproc->p_files[fd];
+            fref(proc->p_files[fd]);
+        }
+    }
+
+    /* Inherit CWD (refcounted vnode) */
+    proc->p_cwd = NULL;
+    if (curproc && curproc->p_cwd)
+    {
+        proc->p_cwd = curproc->p_cwd;
+        vref(proc->p_cwd);
+    }
+#endif
+
+#ifdef __VM__
+    /*
+     * VM stage: clone parent's vmmap. If parent has none, create empty.
+     * (Your vmmap_clone is NYI in your tree right now, so this only matters
+     * once VM is enabled/implemented.)
+     */
+    proc->p_vmmap = NULL;
+    if (curproc && curproc->p_vmmap)
+    {
+        proc->p_vmmap = vmmap_clone(curproc->p_vmmap);
+        if (!proc->p_vmmap)
+        {
+#ifdef __VFS__
+            for (int fd = 0; fd < NFILES; fd++)
+            {
+                if (proc->p_files[fd])
+                    fput(proc->p_files + fd);
+            }
+            if (proc->p_cwd)
+                vput(&proc->p_cwd);
+#endif
+            pt_destroy(proc->p_pml4);
+            slab_obj_free(proc_allocator, proc);
+            return NULL;
+        }
+    }
+    else
+    {
+        proc->p_vmmap = vmmap_create();
+        if (!proc->p_vmmap)
+        {
+#ifdef __VFS__
+            for (int fd = 0; fd < NFILES; fd++)
+            {
+                if (proc->p_files[fd])
+                    fput(proc->p_files + fd);
+            }
+            if (proc->p_cwd)
+                vput(&proc->p_cwd);
+#endif
+            pt_destroy(proc->p_pml4);
+            slab_obj_free(proc_allocator, proc);
+            return NULL;
+        }
+    }
+#endif
+
+    /* Insert into global proc list */
+    list_insert_tail(&proc_list, &proc->p_list_link);
+
+    /* Insert into parent's children list (if parent exists) */
+    if (proc->p_pproc)
+    {
+        list_insert_tail(&proc->p_pproc->p_children, &proc->p_child_link);
+    }
+
+    /* Track init proc pointer */
+    if (proc->p_pid == PID_INIT)
+    {
+        proc_initproc = proc;
+    }
+
+    return proc;
 }
 
 /*
@@ -197,7 +323,49 @@ proc_t *proc_create(const char *name)
  */
 void proc_cleanup(long status)
 {
-    NOT_YET_IMPLEMENTED("PROCS: proc_cleanup");
+    KASSERT(curproc);
+
+    curproc->p_status = status;
+    curproc->p_state = PROC_DEAD;
+
+    /*
+     * If this is init, we should shutdown Weenix.
+     * (initproc_finish() should not return, but we don't rely on that.)
+     */
+    if (curproc->p_pid == PID_INIT)
+    {
+        initproc_finish();
+    }
+
+    /*
+     * Reparent children to init process (if it exists).
+     * If init doesn't exist yet, reparent to idleproc as a fallback.
+     */
+    proc_t *new_parent = proc_initproc ? proc_initproc : &idleproc;
+
+    if (new_parent != curproc)
+    {
+        list_iterate(&curproc->p_children, child, proc_t, p_child_link)
+        {
+            /* Move child from curproc->p_children to new_parent->p_children */
+            list_remove(&child->p_child_link);
+            child->p_pproc = new_parent;
+            list_insert_tail(&new_parent->p_children, &child->p_child_link);
+        }
+    }
+
+#ifdef __VFS__
+    /*
+     * When init exits, it has no parent to later call proc_destroy on it.
+     * The assignment hint says there's repeat code with proc_destroy;
+     * at PROCS stage you can leave most VFS cleanup to proc_destroy for
+     * non-init processes. We'll keep cleanup minimal here.
+     */
+#endif
+
+#ifdef __VM__
+    /* Similar note: most VM cleanup done in proc_destroy by the parent. */
+#endif
 }
 
 /*
@@ -216,7 +384,32 @@ void proc_cleanup(long status)
  */
 void proc_thread_exiting(void *retval)
 {
-    NOT_YET_IMPLEMENTED("PROCS: proc_thread_exiting");
+    KASSERT(curproc);
+    KASSERT(curthr);
+
+    proc_cleanup((long)retval);
+
+    /*
+     * Mark the current thread exited and record retval.
+     * Do this AFTER proc_cleanup because proc_cleanup may sleep/yield later
+     * in other stages; we don't want our kt_state overwritten.
+     */
+    curthr->kt_retval = retval;
+    curthr->kt_state = KT_EXITED;
+
+    /* Wake parent waiters (if any) */
+    if (curproc->p_pproc)
+    {
+        sched_broadcast_on(&curproc->p_pproc->p_wait);
+    }
+
+    /*
+     * Never returns: switch away. core_switch will not re-enqueue us if
+     * we pass NULL queue.
+     */
+    sched_switch(NULL);
+
+    panic("proc_thread_exiting returned!\n");
 }
 
 /*
@@ -227,7 +420,14 @@ void proc_thread_exiting(void *retval)
  */
 void proc_kill(proc_t *proc, long status)
 {
-    NOT_YET_IMPLEMENTED("PROCS: proc_kill");
+    KASSERT(proc);
+    KASSERT(proc != curproc);
+
+    /* Cancel all threads in the target process */
+    list_iterate(&proc->p_threads, thr, kthread_t, kt_plink)
+    {
+        kthread_cancel(thr, (void *)status);
+    }
 }
 
 /*
@@ -242,7 +442,29 @@ void proc_kill(proc_t *proc, long status)
  */
 void proc_kill_all()
 {
-    NOT_YET_IMPLEMENTED("PROCS: proc_kill_all");
+    /*
+     * Kill all processes that are:
+     *  - not curproc
+     *  - not a direct child of idleproc (i.e., not init)
+     *
+     * Note: idleproc itself is not in proc_list by comment.
+     */
+    list_iterate(&proc_list, p, proc_t, p_list_link)
+    {
+        if (p == curproc)
+            continue;
+
+        if (p->p_pproc == &idleproc)
+        {
+            /* direct child of idleproc: keep (typically init) */
+            continue;
+        }
+
+        proc_kill(p, -1);
+    }
+
+    /* Finally kill the current process */
+    do_exit(-1);
 }
 
 /*
@@ -317,8 +539,91 @@ void proc_destroy(proc_t *proc)
  */
 pid_t do_waitpid(pid_t pid, int *status, int options)
 {
-    NOT_YET_IMPLEMENTED("PROCS: do_waitpid");
-    return 0;
+    /* Validate arguments */
+    if (options != 0 || pid == 0 || pid < -1)
+    {
+        return -ENOTSUP;
+    }
+
+    if (pid == -1 && list_empty(&curproc->p_children))
+    {
+        return -ECHILD;
+    }
+
+    proc_t *child = NULL;
+
+    if (pid > 0)
+    {
+        /* Must be one of our children */
+        list_iterate(&curproc->p_children, c, proc_t, p_child_link)
+        {
+            if (c->p_pid == pid)
+            {
+                child = c;
+                break;
+            }
+        }
+        if (!child)
+        {
+            return -ECHILD;
+        }
+    }
+
+    for (;;)
+    {
+        if (pid == -1)
+        {
+            /* Wait for ANY child */
+            proc_t *dead = NULL;
+            list_iterate(&curproc->p_children, c, proc_t, p_child_link)
+            {
+                if (c->p_state == PROC_DEAD)
+                {
+                    dead = c;
+                    break;
+                }
+            }
+
+            if (!dead)
+            {
+                sched_sleep_on(&curproc->p_wait);
+                continue;
+            }
+
+            /* Reap it */
+            pid_t deadpid = dead->p_pid;
+            if (status)
+            {
+                *status = (int)dead->p_status;
+            }
+            list_remove(&dead->p_child_link);
+            proc_destroy(dead);
+            return deadpid;
+        }
+        else
+        {
+            /* Wait for SPECIFIC child pid */
+            if (child->p_state != PROC_DEAD)
+            {
+                sched_sleep_on(&curproc->p_wait);
+
+                /*
+                 * We may have been woken by some other child's exit.
+                 * Re-check the same child again.
+                 */
+                continue;
+            }
+
+            pid_t deadpid = child->p_pid;
+            if (status)
+            {
+                *status = (int)child->p_status;
+            }
+            list_remove(&child->p_child_link);
+            proc_destroy(child);
+            return deadpid;
+        }
+    }
 }
 
 /*
@@ -328,7 +633,7 @@ pid_t do_waitpid(pid_t pid, int *status, int options)
  */
 void do_exit(long status)
 {
-    NOT_YET_IMPLEMENTED("PROCS: do_exit");
+    kthread_exit((void *)status);
 }
 
 /*==========

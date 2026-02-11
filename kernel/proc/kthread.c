@@ -67,8 +67,66 @@ void kthread_init()
 kthread_t *kthread_create(proc_t *proc, kthread_func_t func, long arg1,
                           void *arg2)
 {
-    NOT_YET_IMPLEMENTED("PROCS: kthread_create");
-    return NULL;
+    KASSERT(proc);
+    KASSERT(func);
+
+    /* Allocate thread descriptor */
+    kthread_t *thr = slab_obj_alloc(kthread_allocator);
+    if (!thr)
+        return NULL;
+
+    memset(thr, 0, sizeof(*thr));
+
+    /* Allocate kernel stack (page aligned) */
+    char *kstack = alloc_stack();
+    if (!kstack)
+    {
+        slab_obj_free(kthread_allocator, thr);
+        return NULL;
+    }
+
+    /* Initialize core thread fields */
+    thr->kt_proc = proc;
+    thr->kt_kstack = kstack;
+
+    thr->kt_retval = NULL;
+    thr->kt_errno = 0;
+
+    thr->kt_cancelled = 0;
+    thr->kt_wchan = NULL;
+    thr->kt_state = KT_NO_STATE;
+
+    /* Initialize list links */
+    list_link_init(&thr->kt_plink);
+    list_link_init(&thr->kt_qlink);
+
+    /* Initialize owned mutex list */
+    list_init(&thr->kt_mutexes);
+
+    /* Reset preemption counter */
+    thr->kt_preemption_count = 0;
+
+    /*
+     * Initialize execution context.
+     * context_setup expects:
+     *   - kstack: base address of kernel stack (not stack top)
+     *   - kstacksz: stack size in bytes
+     *
+     * The actual stack pointer will be initialized internally as:
+     *     rsp = kstack + kstacksz
+     */
+    context_setup(&thr->kt_ctx,
+                  (context_func_t)func,
+                  arg1,
+                  arg2,
+                  thr->kt_kstack,
+                  DEFAULT_STACK_SIZE,
+                  proc->p_pml4);
+
+    /* Insert thread into process thread list */
+    list_insert_tail(&proc->p_threads, &thr->kt_plink);
+
+    return thr;
 }
 
 /*
@@ -123,7 +181,14 @@ void kthread_destroy(kthread_t *thr)
  */
 void kthread_cancel(kthread_t *thr, void *retval)
 {
-    NOT_YET_IMPLEMENTED("PROCS: kthread_cancel");
+    KASSERT(thr);
+    KASSERT(thr != curthr);
+
+    // Set return value (what waiters / exit path will observe)
+    thr->kt_retval = retval;
+
+    // Centralize cancellation semantics in scheduler
+    sched_cancel(thr);
 }
 
 /*
@@ -131,5 +196,9 @@ void kthread_cancel(kthread_t *thr, void *retval)
  */
 void kthread_exit(void *retval)
 {
-    NOT_YET_IMPLEMENTED("PROCS: kthread_exit");
+    // Thread exit is handled by proc code in Weenix
+    proc_thread_exiting(retval);
+
+    // Should never return
+    panic("kthread_exit returned!\n");
 }
