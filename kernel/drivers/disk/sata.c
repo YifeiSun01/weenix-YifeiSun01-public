@@ -507,9 +507,23 @@ void sata_init()
 long sata_read_block(blockdev_t *bdev, char *buf, blocknum_t block,
                      size_t block_count)
 {
-    NOT_YET_IMPLEMENTED("DRIVERS: sata_read_block");
-    return -1;
+    KASSERT(bdev);
+    KASSERT(buf);
+    KASSERT(block_count > 0);
+
+    ata_disk_t *disk = bdev_to_ata_disk(bdev);
+
+    /* Convert blocks to sectors */
+    ssize_t lba = (ssize_t)(block * SATA_SECTORS_PER_BLOCK);
+    size_t sectors = block_count * SATA_SECTORS_PER_BLOCK;
+
+    /* ahci_do_operation takes uint16_t sector count */
+    if (sectors == 0 || sectors > 65535)
+        return -EINVAL;
+
+    return ahci_do_operation(disk->port, lba, (uint16_t)sectors, buf, 0);
 }
+
 
 /**
  * Writes a a given number of blocks from a buffer to a block device
@@ -526,6 +540,18 @@ long sata_read_block(blockdev_t *bdev, char *buf, blocknum_t block,
 long sata_write_block(blockdev_t *bdev, const char *buf, blocknum_t block,
                       size_t block_count)
 {
-    NOT_YET_IMPLEMENTED("DRIVERS: sata_write_block");
-    return -1;
+    KASSERT(bdev);
+    KASSERT(buf);
+    KASSERT(block_count > 0);
+
+    ata_disk_t *disk = bdev_to_ata_disk(bdev);
+
+    /* Convert blocks to sectors */
+    ssize_t lba = (ssize_t)(block * SATA_SECTORS_PER_BLOCK);
+    size_t sectors = block_count * SATA_SECTORS_PER_BLOCK;
+
+    if (sectors == 0 || sectors > 65535)
+        return -EINVAL;
+
+    return ahci_do_operation(disk->port, lba, (uint16_t)sectors, (void *)buf, 1);
 }

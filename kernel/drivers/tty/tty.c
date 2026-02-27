@@ -69,8 +69,30 @@ void tty_init()
  */
 ssize_t tty_read(chardev_t *cdev, size_t pos, void *buf, size_t count)
 {
-    NOT_YET_IMPLEMENTED("DRIVERS: tty_read");
-    return -1;
+    (void)pos;
+    KASSERT(cdev);
+    KASSERT(buf);
+
+    tty_t *tty = cd_to_tty(cdev);
+
+    kmutex_lock(&tty->tty_read_mutex);
+
+    uint8_t oldipl = intr_setipl(INTR_KEYBOARD);
+
+    long ret = ldisc_wait_read(&tty->tty_ldisc);
+    if (ret == -EINTR)
+    {
+        intr_setipl(oldipl);
+        kmutex_unlock(&tty->tty_read_mutex);
+        return -EINTR;
+    }
+
+    size_t nread = ldisc_read(&tty->tty_ldisc, (char *)buf, count);
+
+    intr_setipl(oldipl);
+    kmutex_unlock(&tty->tty_read_mutex);
+
+    return (ssize_t)nread;
 }
 
 /**
@@ -88,8 +110,21 @@ ssize_t tty_read(chardev_t *cdev, size_t pos, void *buf, size_t count)
  */
 ssize_t tty_write(chardev_t *cdev, size_t pos, const void *buf, size_t count)
 {
-    NOT_YET_IMPLEMENTED("DRIVERS: tty_write");
-    return -1;
+    (void)pos;
+    KASSERT(cdev);
+    KASSERT(buf);
+
+    tty_t *tty = cd_to_tty(cdev);
+
+    kmutex_lock(&tty->tty_write_mutex);
+
+    uint8_t oldipl = intr_setipl(INTR_KEYBOARD);
+    vterminal_write(&tty->tty_vterminal, (const char *)buf, count);
+    intr_setipl(oldipl);
+
+    kmutex_unlock(&tty->tty_write_mutex);
+
+    return (ssize_t)count;
 }
 
 static void tty_receive_char_multiplexer(uint8_t c)

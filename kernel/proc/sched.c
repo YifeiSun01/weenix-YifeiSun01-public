@@ -142,7 +142,9 @@ void sched_cancel(kthread_t *thr)
     {
         ktqueue_remove(thr->kt_wchan, thr);
         thr->kt_state = KT_RUNNABLE;
-        ktqueue_enqueue(&kt_runq, thr);
+
+        ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+        ktqueue_enqueue(runq, thr);
     }
 
     intr_setipl(oldipl);
@@ -177,7 +179,6 @@ void sched_switch(ktqueue_t *queue)
         intr_enable();
 }
 
-
 /*
  * Set the state of the current thread to runnable and sched_switch() with the
  * current core's runq.
@@ -186,9 +187,10 @@ void sched_yield()
 {
     KASSERT(curthr->kt_state == KT_ON_CPU);
     curthr->kt_state = KT_RUNNABLE;
-    sched_switch(&kt_runq);
-}
 
+    ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+    sched_switch(runq);
+}
 
 /*
  * Make a non-current thread runnable by enqueuing it on the run queue.
@@ -201,7 +203,9 @@ void sched_make_runnable(kthread_t *thr)
     uint8_t oldipl = intr_setipl(IPL_HIGH);
 
     thr->kt_state = KT_RUNNABLE;
-    ktqueue_enqueue(&kt_runq, thr);
+
+    ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+    ktqueue_enqueue(runq, thr);
 
     intr_setipl(oldipl);
 }
@@ -234,7 +238,9 @@ void sched_wakeup_on(ktqueue_t *q, kthread_t **ktp)
     if (thr)
     {
         thr->kt_state = KT_RUNNABLE;
-        ktqueue_enqueue(&kt_runq, thr);
+
+        ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+        ktqueue_enqueue(runq, thr);
     }
 
     intr_setipl(oldipl);
@@ -255,7 +261,9 @@ void sched_broadcast_on(ktqueue_t *q)
         KASSERT(thr);
 
         thr->kt_state = KT_RUNNABLE;
-        ktqueue_enqueue(&kt_runq, thr);
+
+        ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+        ktqueue_enqueue(runq, thr);
     }
 
     intr_setipl(oldipl);
@@ -282,10 +290,12 @@ void core_switch()
         curproc = &idleproc;
         curthr = NULL;
 
+        ktqueue_t *runq = GET_CSD(curcore.kc_id, ktqueue_t, kt_runq);
+
         kthread_t *next_thread = NULL;
         while (1)
         {
-            next_thread = ktqueue_dequeue(&kt_runq);
+            next_thread = ktqueue_dequeue(runq);
             if (next_thread)
                 break;
 
