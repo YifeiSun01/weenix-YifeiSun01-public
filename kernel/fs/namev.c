@@ -32,8 +32,13 @@
 long namev_lookup(vnode_t *dir, const char *name, size_t namelen,
                   vnode_t **res_vnode)
 {
-    NOT_YET_IMPLEMENTED("VFS: namev_lookup");
-    return -ENOTDIR;
+    if (!dir || !res_vnode || !S_ISDIR(dir->vn_mode) || !dir->vn_ops ||
+        !dir->vn_ops->lookup)
+    {
+        return -ENOTDIR;
+    }
+
+    return dir->vn_ops->lookup(dir, name, namelen, res_vnode);
 }
 
 /*
@@ -150,8 +155,122 @@ static const char *namev_tokenize(const char **search, size_t *len)
 long namev_dir(vnode_t *base, const char *path, vnode_t **res_vnode,
                const char **name, size_t *namelen)
 {
-    NOT_YET_IMPLEMENTED("VFS: namev_dir");
-    return 0;
+    const char *search;
+    const char *token;
+    const char *next_token;
+    size_t token_len;
+    size_t next_len;
+    vnode_t *cur;
+    vnode_t *next;
+    long ret;
+
+    if (!path || path[0] == '\0')
+    {
+        return -EINVAL;
+    }
+
+    if (!base)
+    {
+        base = curproc->p_cwd;
+    }
+
+    if (path[0] == '/')
+    {
+        cur = vfs_root_fs.fs_root;
+    }
+    else
+    {
+        cur = base;
+    }
+
+    vref(cur);
+    vlock(cur);
+
+    search = path;
+    token = namev_tokenize(&search, &token_len);
+
+    /*
+     * Path contains only '/' characters, e.g. "/" or "////".
+     * In this case, the path refers to the starting directory itself.
+     */
+    if (token_len == 0)
+    {
+        *res_vnode = cur;
+        *name = path + strlen(path);
+        *namelen = 0;
+        vunlock(cur);
+        return 0;
+    }
+
+    while (1)
+    {
+        const char *peek = search;
+        next_token = namev_tokenize(&peek, &next_len);
+
+        /*
+         * If there is no next token, then token is the basename and cur is
+         * the directory containing it.
+         */
+        if (next_len == 0)
+        {
+            *res_vnode = cur;
+            *name = token;
+            *namelen = token_len;
+            vunlock(cur);
+            return 0;
+        }
+
+        next = NULL;
+        ret = namev_lookup(cur, token, token_len, &next);
+        if (ret < 0)
+        {
+            vunlock(cur);
+            vput(&cur);
+            return ret;
+        }
+
+        /*
+         * For intermediate path components, the resolved vnode must be a directory.
+         * Otherwise, something like "file/nope" should fail with -ENOTDIR.
+         */
+        if (!S_ISDIR(next->vn_mode))
+        {
+            if (next == cur)
+            {
+                vunlock(cur);
+                vput(&next);
+                vput(&cur);
+            }
+            else
+            {
+                vunlock(cur);
+                vput(&cur);
+                vput(&next);
+            }
+            return -ENOTDIR;
+        }
+
+        /*
+         * Special case: lookup(".") may return the same locked vnode.
+         * Keep cur locked, but drop the extra reference from next.
+         */
+        if (next == cur)
+        {
+            vput(&next);
+        }
+        else
+        {
+            vunlock(cur);
+            vput(&cur);
+
+            cur = next;
+            vlock(cur);
+        }
+
+        token = next_token;
+        token_len = next_len;
+        search = peek;
+    }
 }
 
 /*
@@ -180,8 +299,104 @@ long namev_dir(vnode_t *base, const char *path, vnode_t **res_vnode,
 long namev_open(vnode_t *base, const char *path, int oflags, int mode,
                 devid_t devid, struct vnode **res_vnode)
 {
-    NOT_YET_IMPLEMENTED("VFS: namev_open");
-    return 0;
+    vnode_t *dir = NULL;
+    const char *name = NULL;
+    size_t namelen = 0;
+    long ret;
+    int want_dir;
+
+    ret = namev_dir(base, path, &dir, &name, &namelen);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    want_dir = (path[strlen(path) - 1] == '/');
+
+    /*
+     * Path refers directly to the directory returned by namev_dir(),
+     * e.g. "/" or "////".
+     */
+    if (namelen == 0)
+    {
+        *res_vnode = dir;
+        dir = NULL;
+        return 0;
+    }
+
+    if (namelen >= NAME_LEN)
+    {
+        vput(&dir);
+        return -ENAMETOOLONG;
+    }
+
+    vlock(dir);
+    ret = namev_lookup(dir, name, namelen, res_vnode);
+    if (ret == 0)
+    {
+        if (want_dir && !S_ISDIR((*res_vnode)->vn_mode))
+        {
+            if (*res_vnode == dir)
+            {
+                vunlock(dir);
+                vput(res_vnode);
+            }
+            else
+            {
+                vput(res_vnode);
+                vunlock(dir);
+            }
+            vput(&dir);
+            return -ENOTDIR;
+        }
+
+        /*
+         * If lookup returned the same vnode as dir (e.g. basename "."), then
+         * that vnode may still be locked. The caller expects an unlocked vnode.
+         * Also drop dir's local reference, keeping the lookup reference.
+         */
+        if (*res_vnode == dir)
+        {
+            vunlock(dir);
+            vput(&dir);
+            return 0;
+        }
+
+        vunlock(dir);
+        vput(&dir);
+        return 0;
+    }
+
+    if (!(oflags & O_CREAT))
+    {
+        vunlock(dir);
+        vput(&dir);
+        return ret;
+    }
+
+    /*
+     * A trailing '/' implies the basename must be a directory.
+     * namev_open creates files via mknod, so reject this case.
+     */
+    if (want_dir)
+    {
+        vunlock(dir);
+        vput(&dir);
+        return -EINVAL;
+    }
+
+    if (!dir->vn_ops || !dir->vn_ops->mknod)
+    {
+        vunlock(dir);
+        vput(&dir);
+        return -ENOTDIR;
+    }
+
+    ret = dir->vn_ops->mknod(dir, name, namelen, mode, devid, res_vnode);
+
+    vunlock(dir);
+    vput(&dir);
+    return ret;
 }
 
 /*

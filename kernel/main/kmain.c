@@ -160,13 +160,15 @@ static void *initproc_run(long arg1, void *arg2)
 #endif
 
 #ifdef __DRIVERS__
+    driverstest_main(0, NULL);
+    
     /*
      * Start one kshell per terminal.
      * Each kshell runs as its own process.
      */
     for (long i = 0; i < __NTERMS__; i++)
     {
-        kshell_proc_run(i);
+        kshell_proc_run(i, NULL);
     }
 #endif
 

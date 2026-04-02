@@ -26,8 +26,36 @@
  */
 ssize_t do_read(int fd, void *buf, size_t len)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_read");
-    return -1;
+    file_t *file = fget(fd);
+    ssize_t ret;
+
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    if (!(file->f_mode & FMODE_READ))
+    {
+        fput(&file);
+        return -EBADF;
+    }
+
+    if (S_ISDIR(file->f_vnode->vn_mode))
+    {
+        fput(&file);
+        return -EISDIR;
+    }
+
+    vlock(file->f_vnode);
+    ret = file->f_vnode->vn_ops->read(file->f_vnode, file->f_pos, buf, len);
+    if (ret > 0)
+    {
+        file->f_pos += ret;
+    }
+    vunlock(file->f_vnode);
+
+    fput(&file);
+    return ret;
 }
 
 /*
@@ -46,8 +74,42 @@ ssize_t do_read(int fd, void *buf, size_t len)
  */
 ssize_t do_write(int fd, const void *buf, size_t len)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_write");
-    return -1;
+    file_t *file = fget(fd);
+    ssize_t ret;
+    size_t pos;
+
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    if (!(file->f_mode & FMODE_WRITE))
+    {
+        fput(&file);
+        return -EBADF;
+    }
+
+    vlock(file->f_vnode);
+
+    if (file->f_mode & FMODE_APPEND)
+    {
+        pos = file->f_vnode->vn_len;
+    }
+    else
+    {
+        pos = file->f_pos;
+    }
+
+    ret = file->f_vnode->vn_ops->write(file->f_vnode, pos, buf, len);
+    if (ret > 0)
+    {
+        file->f_pos = pos + ret;
+    }
+
+    vunlock(file->f_vnode);
+
+    fput(&file);
+    return ret;
 }
 
 /*
@@ -63,8 +125,13 @@ ssize_t do_write(int fd, const void *buf, size_t len)
  */
 long do_close(int fd)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_close");
-    return -1;
+    if (fd < 0 || fd >= NFILES || !curproc->p_files[fd])
+    {
+        return -EBADF;
+    }
+
+    fput(curproc->p_files + fd);
+    return 0;
 }
 
 /*
@@ -78,8 +145,25 @@ long do_close(int fd)
  */
 long do_dup(int fd)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_dup");
-    return -1;
+    file_t *file;
+    int newfd;
+    long ret;
+
+    file = fget(fd);
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    ret = get_empty_fd(&newfd);
+    if (ret < 0)
+    {
+        fput(&file);
+        return ret;
+    }
+
+    curproc->p_files[newfd] = file;
+    return newfd;
 }
 
 /*
@@ -94,9 +178,34 @@ long do_dup(int fd)
  */
 long do_dup2(int ofd, int nfd)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_dup2");
-    return -1;
+    file_t *file;
+
+    if (nfd < 0 || nfd >= NFILES)
+    {
+        return -EBADF;
+    }
+
+    file = fget(ofd);
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    if (ofd == nfd)
+    {
+        fput(&file);
+        return nfd;
+    }
+
+    if (curproc->p_files[nfd])
+    {
+        do_close(nfd);
+    }
+
+    curproc->p_files[nfd] = file;
+    return nfd;
 }
+
 
 /*
  * Create a file specified by mode and devid at the location specified by path.
@@ -117,8 +226,22 @@ long do_dup2(int ofd, int nfd)
  */
 long do_mknod(const char *path, int mode, devid_t devid)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_mknod");
-    return -1;
+    vnode_t *vn = NULL;
+    long ret;
+
+    if (!S_ISCHR(mode) && !S_ISBLK(mode) && !S_ISREG(mode))
+    {
+        return -EINVAL;
+    }
+
+    ret = namev_open(curproc->p_cwd, path, O_CREAT, mode, devid, &vn);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    vput(&vn);
+    return 0;
 }
 
 /*
@@ -143,8 +266,54 @@ long do_mknod(const char *path, int mode, devid_t devid)
  */
 long do_mkdir(const char *path)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_mkdir");
-    return -1;
+    vnode_t *dir = NULL;
+    vnode_t *existing = NULL;
+    vnode_t *created = NULL;
+    const char *name = NULL;
+    size_t namelen = 0;
+    long ret;
+
+    ret = namev_dir(curproc->p_cwd, path, &dir, &name, &namelen);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (namelen >= NAME_LEN)
+    {
+        vput(&dir);
+        return -ENAMETOOLONG;
+    }
+
+    vlock(dir);
+
+    ret = namev_lookup(dir, name, namelen, &existing);
+    if (ret == 0)
+    {
+        vunlock(dir);
+        vput(&existing);
+        vput(&dir);
+        return -EEXIST;
+    }
+
+    if (ret != -ENOENT)
+    {
+        vunlock(dir);
+        vput(&dir);
+        return ret;
+    }
+
+    ret = dir->vn_ops->mkdir(dir, name, namelen, &created);
+
+    vunlock(dir);
+    vput(&dir);
+
+    if (ret == 0 && created)
+    {
+        vput(&created);
+    }
+
+    return ret;
 }
 
 /*
@@ -165,9 +334,43 @@ long do_mkdir(const char *path)
  */
 long do_rmdir(const char *path)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_rmdir");
-    return -1;
+    vnode_t *dir = NULL;
+    const char *name = NULL;
+    size_t namelen = 0;
+    long ret;
+
+    ret = namev_dir(curproc->p_cwd, path, &dir, &name, &namelen);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (namelen >= NAME_LEN)
+    {
+        vput(&dir);
+        return -ENAMETOOLONG;
+    }
+
+    if (namelen == 1 && name[0] == '.')
+    {
+        vput(&dir);
+        return -EINVAL;
+    }
+
+    if (namelen == 2 && name[0] == '.' && name[1] == '.')
+    {
+        vput(&dir);
+        return -ENOTEMPTY;
+    }
+
+    vlock(dir);
+    ret = dir->vn_ops->rmdir(dir, name, namelen);
+    vunlock(dir);
+
+    vput(&dir);
+    return ret;
 }
+
 
 /*
  * Remove the link between path and the file it refers to.
@@ -183,9 +386,51 @@ long do_rmdir(const char *path)
  */
 long do_unlink(const char *path)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_unlink");
-    return -1;
+    vnode_t *dir = NULL;
+    vnode_t *target = NULL;
+    const char *name = NULL;
+    size_t namelen = 0;
+    long ret;
+
+    ret = namev_dir(curproc->p_cwd, path, &dir, &name, &namelen);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (namelen >= NAME_LEN)
+    {
+        vput(&dir);
+        return -ENAMETOOLONG;
+    }
+
+    vlock(dir);
+
+    ret = namev_lookup(dir, name, namelen, &target);
+    if (ret < 0)
+    {
+        vunlock(dir);
+        vput(&dir);
+        return ret;
+    }
+
+    if (S_ISDIR(target->vn_mode))
+    {
+        vput(&target);
+        vunlock(dir);
+        vput(&dir);
+        return -EPERM;
+    }
+
+    vput(&target);
+
+    ret = dir->vn_ops->unlink(dir, name, namelen);
+
+    vunlock(dir);
+    vput(&dir);
+    return ret;
 }
+
 
 /*
  * Create a hard link newpath that refers to the same file as oldpath.
@@ -206,9 +451,47 @@ long do_unlink(const char *path)
  */
 long do_link(const char *oldpath, const char *newpath)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_link");
-    return -1;
+    vnode_t *target = NULL;
+    vnode_t *newdir = NULL;
+    const char *newname = NULL;
+    size_t newnamelen = 0;
+    long ret;
+
+    ret = namev_resolve(curproc->p_cwd, oldpath, &target);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (S_ISDIR(target->vn_mode))
+    {
+        vput(&target);
+        return -EPERM;
+    }
+
+    ret = namev_dir(curproc->p_cwd, newpath, &newdir, &newname, &newnamelen);
+    if (ret < 0)
+    {
+        vput(&target);
+        return ret;
+    }
+
+    if (newnamelen >= NAME_LEN)
+    {
+        vput(&newdir);
+        vput(&target);
+        return -ENAMETOOLONG;
+    }
+
+    vlock_in_order(newdir, target);
+    ret = newdir->vn_ops->link(newdir, newname, newnamelen, target);
+    vunlock_in_order(newdir, target);
+
+    vput(&newdir);
+    vput(&target);
+    return ret;
 }
+
 
 /* Rename a file or directory.
  *
@@ -244,9 +527,44 @@ long do_link(const char *oldpath, const char *newpath)
  */
 long do_rename(const char *oldpath, const char *newpath)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_rename");
-    return -1;
+    vnode_t *olddir = NULL;
+    vnode_t *newdir = NULL;
+    const char *oldname = NULL;
+    const char *newname = NULL;
+    size_t oldnamelen = 0;
+    size_t newnamelen = 0;
+    long ret;
+
+    ret = namev_dir(curproc->p_cwd, oldpath, &olddir, &oldname, &oldnamelen);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    ret = namev_dir(curproc->p_cwd, newpath, &newdir, &newname, &newnamelen);
+    if (ret < 0)
+    {
+        vput(&olddir);
+        return ret;
+    }
+
+    if (oldnamelen >= NAME_LEN || newnamelen >= NAME_LEN)
+    {
+        vput(&olddir);
+        vput(&newdir);
+        return -ENAMETOOLONG;
+    }
+
+    vlock_in_order(olddir, newdir);
+    ret = olddir->vn_ops->rename(olddir, oldname, oldnamelen,
+                                 newdir, newname, newnamelen);
+    vunlock_in_order(olddir, newdir);
+
+    vput(&olddir);
+    vput(&newdir);
+    return ret;
 }
+
 
 /* Set the current working directory to the directory represented by path.
  *
@@ -262,8 +580,31 @@ long do_rename(const char *oldpath, const char *newpath)
  */
 long do_chdir(const char *path)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_chdir");
-    return -1;
+    vnode_t *vn = NULL;
+    vnode_t *oldcwd = NULL;
+    long ret;
+
+    ret = namev_resolve(curproc->p_cwd, path, &vn);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    if (!S_ISDIR(vn->vn_mode))
+    {
+        vput(&vn);
+        return -ENOTDIR;
+    }
+
+    oldcwd = curproc->p_cwd;
+    curproc->p_cwd = vn;
+
+    if (oldcwd)
+    {
+        vput(&oldcwd);
+    }
+
+    return 0;
 }
 
 /*
@@ -282,8 +623,31 @@ long do_chdir(const char *path)
  */
 ssize_t do_getdent(int fd, struct dirent *dirp)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_getdent");
-    return -1;
+    file_t *file = fget(fd);
+    ssize_t ret;
+
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    if (!S_ISDIR(file->f_vnode->vn_mode))
+    {
+        fput(&file);
+        return -ENOTDIR;
+    }
+
+    vlock(file->f_vnode);
+    ret = file->f_vnode->vn_ops->readdir(file->f_vnode, file->f_pos, dirp);
+    if (ret > 0)
+    {
+        file->f_pos += ret;
+        ret = sizeof(dirent_t);
+    }
+    vunlock(file->f_vnode);
+
+    fput(&file);
+    return ret;
 }
 
 /*
@@ -301,9 +665,45 @@ ssize_t do_getdent(int fd, struct dirent *dirp)
  */
 off_t do_lseek(int fd, off_t offset, int whence)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_lseek");
-    return -1;
+    file_t *file = fget(fd);
+    off_t base;
+    off_t newpos;
+
+    if (!file)
+    {
+        return -EBADF;
+    }
+
+    switch (whence)
+    {
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        base = (off_t)file->f_pos;
+        break;
+    case SEEK_END:
+        vlock(file->f_vnode);
+        base = (off_t)file->f_vnode->vn_len;
+        vunlock(file->f_vnode);
+        break;
+    default:
+        fput(&file);
+        return -EINVAL;
+    }
+
+    newpos = base + offset;
+    if (newpos < 0)
+    {
+        fput(&file);
+        return -EINVAL;
+    }
+
+    file->f_pos = (size_t)newpos;
+    fput(&file);
+    return newpos;
 }
+
 
 /* Use buf to return the status of the file represented by path.
  *
@@ -312,8 +712,21 @@ off_t do_lseek(int fd, off_t offset, int whence)
  */
 long do_stat(const char *path, stat_t *buf)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_stat");
-    return -1;
+    vnode_t *vn = NULL;
+    long ret;
+
+    ret = namev_resolve(curproc->p_cwd, path, &vn);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    vlock(vn);
+    ret = vn->vn_ops->stat(vn, buf);
+    vunlock(vn);
+
+    vput(&vn);
+    return ret;
 }
 
 #ifdef __MOUNTING__

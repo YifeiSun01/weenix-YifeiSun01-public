@@ -16,7 +16,7 @@ function wg {
         fi
     fi
 
-    WEENIX_DIR=./
+    WEENIX_DIR=/home/ysun33/projects/weenix-YifeiSun01
 
     if [[ "$1" = "-n" ]]; then
         $WEENIX_DIR/weenix -n -d gdb; pkill qemu
@@ -28,12 +28,12 @@ function wg {
 function rw {
      if [[ $# -eq 1 ]]; then
         if [[ "$1" != "-n" ]]; then
-            echo 'incorrect usage' ]]
+            echo 'incorrect usage'
             return 127
         fi
     fi
 
-    WEENIX_DIR=./
+    WEENIX_DIR=/home/ysun33/projects/weenix-YifeiSun01
 
     if [[ "$1" = "-n" ]]; then
         $WEENIX_DIR/weenix -n;

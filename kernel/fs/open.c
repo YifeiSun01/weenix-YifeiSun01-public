@@ -66,6 +66,100 @@ long get_empty_fd(int *fd)
  */
 long do_open(const char *filename, int oflags)
 {
-    NOT_YET_IMPLEMENTED("VFS: do_open");
-    return -1;
+    int fd;
+    long ret;
+    vnode_t *vn = NULL;
+    unsigned int mode = 0;
+
+    /*
+     * Only reject the clearly invalid case where both O_WRONLY and O_RDWR
+     * are specified. O_RDONLY is 0, so it does not need separate checking.
+     */
+    if ((oflags & O_WRONLY) && (oflags & O_RDWR))
+    {
+        return -EINVAL;
+    }
+
+    ret = get_empty_fd(&fd);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    ret = namev_open(curproc->p_cwd, filename, oflags, S_IFREG, 0, &vn);
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    /*
+     * Convert open flags to file mode flags.
+     */
+    if (oflags & O_RDWR)
+    {
+        mode = FMODE_READ | FMODE_WRITE;
+    }
+    else if (oflags & O_WRONLY)
+    {
+        mode = FMODE_WRITE;
+    }
+    else
+    {
+        mode = FMODE_READ;
+    }
+
+    if (oflags & O_APPEND)
+    {
+        mode |= FMODE_APPEND;
+    }
+
+    /*
+     * Directories cannot be opened with write access.
+     */
+    if (S_ISDIR(vn->vn_mode) && (mode & FMODE_WRITE))
+    {
+        vput(&vn);
+        return -EISDIR;
+    }
+
+    /*
+     * Special files must have a real backing device.
+     */
+    if (S_ISCHR(vn->vn_mode) && !vn->vn_dev.chardev)
+    {
+        vput(&vn);
+        return -ENXIO;
+    }
+
+    if (S_ISBLK(vn->vn_mode) && !vn->vn_dev.blockdev)
+    {
+        vput(&vn);
+        return -ENXIO;
+    }
+
+    if (fcreate(fd, vn, mode) == NULL)
+    {
+        vput(&vn);
+        return -ENOMEM;
+    }
+
+    /*
+     * Truncate only regular files.
+     * Do this only after open has succeeded.
+     */
+    if ((oflags & O_TRUNC) && S_ISREG(vn->vn_mode))
+    {
+        KASSERT(vn->vn_ops->truncate_file != NULL);
+        vlock(vn);
+        vn->vn_ops->truncate_file(vn);
+        vunlock(vn);
+    }
+
+    /*
+     * fcreate() adds its own reference to vn, so drop the local one obtained
+     * from namev_open().
+     */
+    vput(&vn);
+
+    return fd;
 }

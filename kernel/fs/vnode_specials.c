@@ -110,8 +110,18 @@ static long special_file_stat(vnode_t *file, stat_t *ss)
 static ssize_t chardev_file_read(vnode_t *file, size_t pos, void *buf,
                                  size_t count)
 {
-    NOT_YET_IMPLEMENTED("VFS: chardev_file_read");
-    return 0;
+    ssize_t ret;
+
+    KASSERT(file != NULL);
+    KASSERT(file->vn_dev.chardev != NULL);
+    KASSERT(file->vn_dev.chardev->cd_ops != NULL);
+    KASSERT(file->vn_dev.chardev->cd_ops->read != NULL);
+
+    vunlock(file);
+    ret = file->vn_dev.chardev->cd_ops->read(file->vn_dev.chardev, pos, buf, count);
+    vlock(file);
+
+    return ret;
 }
 
 /*
@@ -125,8 +135,18 @@ static ssize_t chardev_file_read(vnode_t *file, size_t pos, void *buf,
 static long chardev_file_write(vnode_t *file, size_t pos, const void *buf,
                                size_t count)
 {
-    NOT_YET_IMPLEMENTED("VFS: chardev_file_write");
-    return 0;
+    ssize_t ret;
+
+    KASSERT(file != NULL);
+    KASSERT(file->vn_dev.chardev != NULL);
+    KASSERT(file->vn_dev.chardev->cd_ops != NULL);
+    KASSERT(file->vn_dev.chardev->cd_ops->write != NULL);
+
+    vunlock(file);
+    ret = file->vn_dev.chardev->cd_ops->write(file->vn_dev.chardev, pos, buf, count);
+    vlock(file);
+
+    return ret;
 }
 
 /*
