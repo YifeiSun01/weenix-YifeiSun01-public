@@ -2,6 +2,8 @@
 #include "errno.h"
 
 #include "command.h"
+#include "globals.h"
+#include "proc/proc.h"
 
 #ifdef __VFS__
 
@@ -53,6 +55,21 @@ long kshell_clear(kshell_t *ksh, size_t argc, char **argv)
 
 long kshell_halt(kshell_t *ksh, size_t argc, char **argv)
 {
+#ifdef __VFS__
+    for (int fd = 0; fd < NFILES; fd++)
+    {
+        if (curproc && curproc->p_files[fd])
+        {
+            do_close(fd);
+        }
+    }
+
+    if (curproc && curproc->p_cwd)
+    {
+        vput(&curproc->p_cwd);
+    }
+#endif
+
     proc_kill_all();
     return 0;
 }

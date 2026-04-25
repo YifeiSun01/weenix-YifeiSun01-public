@@ -131,8 +131,117 @@ static inline void s5_release_file_block(pframe_t **pfp)
 long s5_file_block_to_disk_block(s5_node_t *sn, size_t file_blocknum,
                                  int alloc, int *newp)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5_file_block_to_disk_block");
-    return -1;
+    s5fs_t *s5fs = VNODE_TO_S5FS(&sn->vnode);
+    s5_inode_t *inode = &sn->inode;
+
+    if (newp)
+    {
+        *newp = 0;
+    }
+
+    if (file_blocknum >= S5_MAX_FILE_BLOCKS)
+    {
+        return -EINVAL;
+    }
+
+    if (file_blocknum < S5_NDIRECT_BLOCKS)
+    {
+        uint32_t disk_block = inode->s5_direct_blocks[file_blocknum];
+
+        if (disk_block)
+        {
+            return disk_block;
+        }
+
+        if (!alloc)
+        {
+            return 0;
+        }
+
+        long new_block = s5_alloc_block(s5fs);
+        if (new_block < 0)
+        {
+            return new_block;
+        }
+
+        inode->s5_direct_blocks[file_blocknum] = (uint32_t)new_block;
+        sn->dirtied_inode = 1;
+
+        if (newp)
+        {
+            *newp = 1;
+        }
+
+        return new_block;
+    }
+
+    size_t indirect_index = file_blocknum - S5_NDIRECT_BLOCKS;
+
+    if (!inode->s5_indirect_block)
+    {
+        if (!alloc)
+        {
+            return 0;
+        }
+
+        long new_indirect = s5_alloc_block(s5fs);
+        if (new_indirect < 0)
+        {
+            return new_indirect;
+        }
+
+        inode->s5_indirect_block = (uint32_t)new_indirect;
+        sn->dirtied_inode = 1;
+
+        /*
+         * The indirect block is metadata. Use s5_get_meta_disk_block here
+         * because it locks the filesystem mobj before creating or finding
+         * the pframe. Calling s5_cache_and_clear_block directly on s5f_mobj
+         * would violate mobj_create_pframe's locking requirement.
+         */
+        pframe_t *indirect_pf;
+        s5_get_meta_disk_block(s5fs, new_indirect, 1, &indirect_pf);
+        memset(indirect_pf->pf_addr, 0, S5_BLOCK_SIZE);
+        indirect_pf->pf_dirty = 1;
+        s5_release_disk_block(&indirect_pf);
+    }
+
+    pframe_t *pf;
+    s5_get_meta_disk_block(s5fs, inode->s5_indirect_block, alloc, &pf);
+
+    uint32_t *blocks = (uint32_t *)pf->pf_addr;
+    uint32_t disk_block = blocks[indirect_index];
+
+    if (disk_block)
+    {
+        s5_release_disk_block(&pf);
+        return disk_block;
+    }
+
+    if (!alloc)
+    {
+        s5_release_disk_block(&pf);
+        return 0;
+    }
+
+    long new_block = s5_alloc_block(s5fs);
+    if (new_block < 0)
+    {
+        s5_release_disk_block(&pf);
+        return new_block;
+    }
+
+    blocks[indirect_index] = (uint32_t)new_block;
+    pf->pf_dirty = 1;
+
+    s5_release_disk_block(&pf);
+
+    if (newp)
+    {
+        *newp = 1;
+    }
+
+    return new_block;
 }
 
 /* Given a mobj and a block, clear any data in the block and store a newly
@@ -180,8 +289,44 @@ pframe_t *s5_cache_and_clear_block(mobj_t *mo, long block, long loc) {
  */
 ssize_t s5_read_file(s5_node_t *sn, size_t pos, char *buf, size_t len)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5_read_file");
-    return -1;
+    size_t file_size = sn->inode.s5_un.s5_size;
+
+    if (len == 0 || pos >= file_size)
+    {
+        return 0;
+    }
+
+    if (pos + len > file_size)
+    {
+        len = file_size - pos;
+    }
+
+    size_t bytes_read = 0;
+
+    while (bytes_read < len)
+    {
+        size_t current_pos = pos + bytes_read;
+        size_t file_blocknum = S5_DATA_BLOCK(current_pos);
+        size_t block_offset = S5_DATA_OFFSET(current_pos);
+        size_t bytes_in_block = S5_BLOCK_SIZE - block_offset;
+        size_t bytes_left = len - bytes_read;
+        size_t bytes_this_round = MIN(bytes_left, bytes_in_block);
+
+        pframe_t *pf;
+        long ret = s5_get_file_block(sn, file_blocknum, 0, &pf);
+        if (ret < 0)
+        {
+            return ret;
+        }
+
+        memcpy(buf + bytes_read, (char *)pf->pf_addr + block_offset,
+               bytes_this_round);
+
+        s5_release_file_block(&pf);
+        bytes_read += bytes_this_round;
+    }
+
+    return (ssize_t)bytes_read;
 }
 
 /* Write to a file.
@@ -218,8 +363,76 @@ ssize_t s5_read_file(s5_node_t *sn, size_t pos, char *buf, size_t len)
  */
 ssize_t s5_write_file(s5_node_t *sn, size_t pos, const char *buf, size_t len)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5_write_file");
-    return -1;
+    if (pos >= S5_MAX_FILE_SIZE)
+    {
+        return -EFBIG;
+    }
+
+    if (len == 0)
+    {
+        return 0;
+    }
+
+    if (pos + len > S5_MAX_FILE_SIZE)
+    {
+        len = S5_MAX_FILE_SIZE - pos;
+    }
+
+    size_t old_size = sn->inode.s5_un.s5_size;
+    size_t requested_end = pos + len;
+
+    if (requested_end > sn->vnode.vn_len)
+    {
+        sn->vnode.vn_len = requested_end;
+        sn->inode.s5_un.s5_size = requested_end;
+        sn->dirtied_inode = 1;
+    }
+
+    size_t bytes_written = 0;
+
+    while (bytes_written < len)
+    {
+        size_t current_pos = pos + bytes_written;
+        size_t file_blocknum = S5_DATA_BLOCK(current_pos);
+        size_t block_offset = S5_DATA_OFFSET(current_pos);
+        size_t bytes_in_block = S5_BLOCK_SIZE - block_offset;
+        size_t bytes_left = len - bytes_written;
+        size_t bytes_this_round = MIN(bytes_left, bytes_in_block);
+
+        pframe_t *pf;
+        long ret = s5_get_file_block(sn, file_blocknum, 1, &pf);
+        if (ret < 0)
+        {
+            size_t actual_end = pos + bytes_written;
+
+            if (actual_end < old_size)
+            {
+                actual_end = old_size;
+            }
+
+            sn->vnode.vn_len = actual_end;
+            sn->inode.s5_un.s5_size = actual_end;
+            sn->dirtied_inode = 1;
+
+            return ret;
+        }
+
+        memcpy((char *)pf->pf_addr + block_offset, buf + bytes_written,
+               bytes_this_round);
+        pf->pf_dirty = 1;
+
+        s5_release_file_block(&pf);
+        bytes_written += bytes_this_round;
+    }
+
+    if (pos + bytes_written > old_size)
+    {
+        sn->vnode.vn_len = pos + bytes_written;
+        sn->inode.s5_un.s5_size = pos + bytes_written;
+        sn->dirtied_inode = 1;
+    }
+
+    return (ssize_t)bytes_written;
 }
 
 /* Allocate one block from the filesystem.
@@ -246,8 +459,46 @@ ssize_t s5_write_file(s5_node_t *sn, size_t pos, const char *buf, size_t len)
  */
 static long s5_alloc_block(s5fs_t *s5fs)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5_alloc_block");
-    return -1;
+    s5_lock_super(s5fs);
+
+    s5_super_t *s = &s5fs->s5f_super;
+    uint32_t blockno;
+
+    if (s->s5s_nfree > 0)
+    {
+        blockno = s->s5s_free_blocks[--s->s5s_nfree];
+        KASSERT(blockno);
+
+        mobj_delete_pframe(&s5fs->s5f_mobj, blockno);
+
+        s5_unlock_super(s5fs);
+        dbg(DBG_S5FS, "allocated disk block %d\n", blockno);
+        return blockno;
+    }
+
+    blockno = s->s5s_free_blocks[S5_NBLKS_PER_FNODE - 1];
+
+    if (blockno == (uint32_t)-1)
+    {
+        s5_unlock_super(s5fs);
+        return -ENOSPC;
+    }
+
+    KASSERT(blockno);
+
+    pframe_t *pf;
+    s5_get_meta_disk_block(s5fs, blockno, 0, &pf);
+    memcpy(s->s5s_free_blocks, pf->pf_addr, sizeof(s->s5s_free_blocks));
+    s5_release_disk_block(&pf);
+
+    s->s5s_nfree = S5_NBLKS_PER_FNODE - 1;
+
+    mobj_delete_pframe(&s5fs->s5f_mobj, blockno);
+
+    s5_unlock_super(s5fs);
+
+    dbg(DBG_S5FS, "allocated disk block %d\n", blockno);
+    return blockno;
 }
 
 /*
@@ -448,8 +699,38 @@ long s5_find_dirent(s5_node_t *sn, const char *name, size_t namelen,
 {
     KASSERT(S_ISDIR(sn->vnode.vn_mode) && "should be handled at the VFS level");
     KASSERT(S5_BLOCK_SIZE == PAGE_SIZE && "be wary, thee");
-    NOT_YET_IMPLEMENTED("S5FS: s5_find_dirent");
-    return -1;
+
+    size_t pos = 0;
+    s5_dirent_t dirent;
+
+    while (1)
+    {
+        ssize_t ret = s5_read_file(sn, pos, (char *)&dirent,
+                                   sizeof(s5_dirent_t));
+        if (ret < 0)
+        {
+            return ret;
+        }
+
+        if (ret == 0)
+        {
+            return -ENOENT;
+        }
+
+        KASSERT(ret == sizeof(s5_dirent_t));
+
+        if (name_match(dirent.s5d_name, name, namelen))
+        {
+            if (filepos)
+            {
+                *filepos = pos;
+            }
+
+            return dirent.s5d_inode;
+        }
+
+        pos += sizeof(s5_dirent_t);
+    }
 }
 
 /* Remove the directory entry specified by name and namelen from the directory
@@ -480,7 +761,36 @@ void s5_remove_dirent(s5_node_t *sn, const char *name, size_t namelen,
 {
     vnode_t *dir = &sn->vnode;
     s5_inode_t *inode = &sn->inode;
-    NOT_YET_IMPLEMENTED("S5FS: s5_remove_dirent");
+
+    KASSERT(S_ISDIR(dir->vn_mode));
+
+    size_t remove_pos;
+    long ino = s5_find_dirent(sn, name, namelen, &remove_pos);
+    KASSERT(ino >= 0);
+    KASSERT((uint32_t)ino == child->inode.s5_number);
+    KASSERT(dir->vn_len >= sizeof(s5_dirent_t));
+
+    size_t last_pos = dir->vn_len - sizeof(s5_dirent_t);
+
+    if (remove_pos != last_pos)
+    {
+        s5_dirent_t last_dirent;
+        ssize_t read_ret = s5_read_file(sn, last_pos, (char *)&last_dirent,
+                                        sizeof(s5_dirent_t));
+        KASSERT(read_ret == sizeof(s5_dirent_t));
+
+        ssize_t write_ret = s5_write_file(sn, remove_pos,
+                                          (const char *)&last_dirent,
+                                          sizeof(s5_dirent_t));
+        KASSERT(write_ret == sizeof(s5_dirent_t));
+    }
+
+    dir->vn_len -= sizeof(s5_dirent_t);
+    inode->s5_un.s5_size = dir->vn_len;
+    sn->dirtied_inode = 1;
+
+    child->inode.s5_linkcount--;
+    child->dirtied_inode = 1;
 }
 
 /* Replace a directory entry.
@@ -510,7 +820,32 @@ void s5_replace_dirent(s5_node_t *sn, const char *name, size_t namelen,
 {
     vnode_t *dir = &sn->vnode;
     s5_inode_t *inode = &sn->inode;
-    NOT_YET_IMPLEMENTED("RENAMEDIR: s5_replace_dirent");
+
+    KASSERT(S_ISDIR(dir->vn_mode));
+
+    size_t filepos;
+    long ino = s5_find_dirent(sn, name, namelen, &filepos);
+    KASSERT(ino >= 0);
+    KASSERT((uint32_t)ino == old->inode.s5_number);
+
+    s5_dirent_t dirent;
+    memset(&dirent, 0, sizeof(dirent));
+    dirent.s5d_inode = new->inode.s5_number;
+    strncpy(dirent.s5d_name, name, MIN(namelen, S5_NAME_LEN - 1));
+    dirent.s5d_name[MIN(namelen, S5_NAME_LEN - 1)] = '\0';
+
+    ssize_t ret = s5_write_file(sn, filepos, (const char *)&dirent,
+                                sizeof(s5_dirent_t));
+    KASSERT(ret == sizeof(s5_dirent_t));
+
+    old->inode.s5_linkcount--;
+    old->dirtied_inode = 1;
+
+    new->inode.s5_linkcount++;
+    new->dirtied_inode = 1;
+
+    inode->s5_un.s5_size = dir->vn_len;
+    sn->dirtied_inode = 1;
 }
 
 /* Create a directory entry.
@@ -533,9 +868,41 @@ long s5_link(s5_node_t *dir, const char *name, size_t namelen,
              s5_node_t *child)
 {
     KASSERT(kmutex_owns_mutex(&dir->vnode.vn_mobj.mo_mutex));
+    KASSERT(S_ISDIR(dir->vnode.vn_mode));
+    KASSERT(child->vnode.vn_fs == dir->vnode.vn_fs);
+    KASSERT(namelen < S5_NAME_LEN);
 
-    NOT_YET_IMPLEMENTED("S5FS: s5_link");
-    return -1;
+    long existing = s5_find_dirent(dir, name, namelen, NULL);
+    if (existing >= 0)
+    {
+        return -EEXIST;
+    }
+
+    if (existing != -ENOENT)
+    {
+        return existing;
+    }
+
+    s5_dirent_t dirent;
+    memset(&dirent, 0, sizeof(dirent));
+    dirent.s5d_inode = child->inode.s5_number;
+    strncpy(dirent.s5d_name, name, MIN(namelen, S5_NAME_LEN - 1));
+    dirent.s5d_name[MIN(namelen, S5_NAME_LEN - 1)] = '\0';
+
+    ssize_t ret = s5_write_file(dir, dir->vnode.vn_len,
+                                (const char *)&dirent,
+                                sizeof(s5_dirent_t));
+    if (ret < 0)
+    {
+        return ret;
+    }
+
+    KASSERT(ret == sizeof(s5_dirent_t));
+
+    child->inode.s5_linkcount++;
+    child->dirtied_inode = 1;
+
+    return 0;
 }
 
 /* Return the number of file blocks allocated for sn. This means any
@@ -550,8 +917,46 @@ long s5_link(s5_node_t *dir, const char *name, size_t namelen,
  */
 long s5_inode_blocks(s5_node_t *sn)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5_inode_blocks");
-    return -1;
+    s5_inode_t *inode = &sn->inode;
+    long blocks = 0;
+
+    if (inode->s5_type == S5_TYPE_CHR || inode->s5_type == S5_TYPE_BLK)
+    {
+        return 0;
+    }
+
+    KASSERT(inode->s5_type == S5_TYPE_DATA || inode->s5_type == S5_TYPE_DIR);
+
+    for (size_t i = 0; i < S5_NDIRECT_BLOCKS; i++)
+    {
+        if (inode->s5_direct_blocks[i])
+        {
+            blocks++;
+        }
+    }
+
+    if (inode->s5_indirect_block)
+    {
+        blocks++;
+
+        pframe_t *pf;
+        s5_get_meta_disk_block(VNODE_TO_S5FS(&sn->vnode),
+                               inode->s5_indirect_block, 0, &pf);
+
+        uint32_t *indirect_blocks = (uint32_t *)pf->pf_addr;
+
+        for (size_t i = 0; i < S5_NIDIRECT_BLOCKS; i++)
+        {
+            if (indirect_blocks[i])
+            {
+                blocks++;
+            }
+        }
+
+        s5_release_disk_block(&pf);
+    }
+
+    return blocks;
 }
 
 /**

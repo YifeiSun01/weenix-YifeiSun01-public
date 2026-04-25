@@ -16,6 +16,7 @@
 #include "fs/stat.h"
 
 #include "mm/kmalloc.h"
+#include "mm/mobj.h"
 
 static long s5_check_super(s5_super_t *super);
 
@@ -260,7 +261,51 @@ static void s5fs_sync(fs_t *fs)
  */
 static void s5fs_read_vnode(fs_t *fs, vnode_t *vn)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_read_vnode");
+    s5fs_t *s5fs = FS_TO_S5FS(fs);
+    s5_node_t *sn = VNODE_TO_S5NODE(vn);
+
+    pframe_t *pf;
+    s5_get_meta_disk_block(s5fs, S5_INODE_BLOCK(vn->vn_vno), 0, &pf);
+
+    s5_inode_t *disk_inode =
+        (s5_inode_t *)pf->pf_addr + S5_INODE_OFFSET(vn->vn_vno);
+    KASSERT(disk_inode->s5_number == vn->vn_vno);
+
+    memcpy(&sn->inode, disk_inode, sizeof(s5_inode_t));
+    sn->dirtied_inode = 0;
+
+    vn->vn_len = sn->inode.s5_un.s5_size;
+
+    switch (sn->inode.s5_type)
+    {
+        case S5_TYPE_DATA:
+            vn->vn_mode = S_IFREG;
+            vn->vn_ops = &s5fs_file_vops;
+            break;
+
+        case S5_TYPE_DIR:
+            vn->vn_mode = S_IFDIR;
+            vn->vn_ops = &s5fs_dir_vops;
+            break;
+
+        case S5_TYPE_CHR:
+            vn->vn_mode = S_IFCHR;
+            vn->vn_devid = sn->inode.s5_indirect_block;
+            vn->vn_ops = NULL;
+            break;
+
+        case S5_TYPE_BLK:
+            vn->vn_mode = S_IFBLK;
+            vn->vn_devid = sn->inode.s5_indirect_block;
+            vn->vn_ops = NULL;
+            break;
+
+        default:
+            panic("s5fs_read_vnode: invalid inode type %d\n",
+                  sn->inode.s5_type);
+    }
+
+    s5_release_disk_block(&pf);
 }
 
 /* Clean up the inode corresponding to the given vnode.
@@ -276,15 +321,34 @@ static void s5fs_read_vnode(fs_t *fs, vnode_t *vn)
  */
 static void s5fs_delete_vnode(fs_t *fs, vnode_t *vn)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_delete_vnode");
+    s5fs_t *s5fs = FS_TO_S5FS(fs);
+    s5_node_t *sn = VNODE_TO_S5NODE(vn);
+
+    if (sn->dirtied_inode)
+    {
+        pframe_t *pf;
+        s5_get_meta_disk_block(s5fs, S5_INODE_BLOCK(vn->vn_vno), 1, &pf);
+
+        s5_inode_t *disk_inode =
+            (s5_inode_t *)pf->pf_addr + S5_INODE_OFFSET(vn->vn_vno);
+        memcpy(disk_inode, &sn->inode, sizeof(s5_inode_t));
+        pf->pf_dirty = 1;
+
+        s5_release_disk_block(&pf);
+        sn->dirtied_inode = 0;
+    }
+
+    if (sn->inode.s5_linkcount == 0)
+    {
+        s5_free_inode(s5fs, vn->vn_vno);
+    }
 }
 
 /* Wrapper around s5_read_file. */
 static ssize_t s5fs_read(vnode_t *vnode, size_t pos, void *buf, size_t len)
 {
     KASSERT(!S_ISDIR(vnode->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_read");
-    return -1;
+    return s5_read_file(VNODE_TO_S5NODE(vnode), pos, (char *)buf, len);
 }
 
 /* Wrapper around s5_write_file. */
@@ -292,8 +356,7 @@ static ssize_t s5fs_write(vnode_t *vnode, size_t pos, const void *buf,
                           size_t len)
 {
     KASSERT(!S_ISDIR(vnode->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_write");
-    return -1;
+    return s5_write_file(VNODE_TO_S5NODE(vnode), pos, (const char *)buf, len);
 }
 
 /*
@@ -302,7 +365,8 @@ static ssize_t s5fs_write(vnode_t *vnode, size_t pos, const void *buf,
  */
 static long s5fs_mmap(vnode_t *file, mobj_t **ret)
 {
-    NOT_YET_IMPLEMENTED("VM: s5fs_mmap");
+    mobj_ref(&file->vn_mobj);
+    *ret = &file->vn_mobj;
     return 0;
 }
 
@@ -332,8 +396,45 @@ static long s5fs_mknod(struct vnode *dir, const char *name, size_t namelen,
                        int mode, devid_t devid, struct vnode **out)
 {
     KASSERT(S_ISDIR(dir->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_mknod");
-    return -1;
+
+    uint16_t type;
+
+    if (S_ISREG(mode))
+    {
+        type = S5_TYPE_DATA;
+    }
+    else if (S_ISCHR(mode))
+    {
+        type = S5_TYPE_CHR;
+    }
+    else if (S_ISBLK(mode))
+    {
+        type = S5_TYPE_BLK;
+    }
+    else
+    {
+        return -ENOTSUP;
+    }
+
+    long ino = s5_alloc_inode(VNODE_TO_S5FS(dir), type, devid);
+    if (ino < 0)
+    {
+        return ino;
+    }
+
+    vnode_t *child = vget(dir->vn_fs, (ino_t)ino);
+    KASSERT(child);
+
+    long ret = s5_link(VNODE_TO_S5NODE(dir), name, namelen,
+                       VNODE_TO_S5NODE(child));
+    if (ret < 0)
+    {
+        vput(&child);
+        return ret;
+    }
+
+    *out = child;
+    return 0;
 }
 
 /* Search for a given entry within a directory.
@@ -354,8 +455,25 @@ static long s5fs_mknod(struct vnode *dir, const char *name, size_t namelen,
 long s5fs_lookup(vnode_t *dir, const char *name, size_t namelen,
                  vnode_t **ret)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_lookup");
-    return -1;
+    KASSERT(S_ISDIR(dir->vn_mode) && "should be handled at the VFS level");
+
+    long ino = s5_find_dirent(VNODE_TO_S5NODE(dir), name, namelen, NULL);
+    if (ino < 0)
+    {
+        return ino;
+    }
+
+    if ((ino_t)ino == dir->vn_vno)
+    {
+        vref(dir);
+        *ret = dir;
+    }
+    else
+    {
+        *ret = vget(dir->vn_fs, (ino_t)ino);
+    }
+
+    return 0;
 }
 
 /* Wrapper around s5_link.
@@ -367,8 +485,14 @@ static long s5fs_link(vnode_t *dir, const char *name, size_t namelen,
                       vnode_t *child)
 {
     KASSERT(S_ISDIR(dir->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_link");
-    return -1;
+
+    if (S_ISDIR(child->vn_mode))
+    {
+        return -EISDIR;
+    }
+
+    return s5_link(VNODE_TO_S5NODE(dir), name, namelen,
+                   VNODE_TO_S5NODE(child));
 }
 
 /* Remove the directory entry in dir corresponding to name and namelen.
@@ -387,8 +511,23 @@ static long s5fs_unlink(vnode_t *dir, const char *name, size_t namelen)
     KASSERT(S_ISDIR(dir->vn_mode) && "should be handled at the VFS level");
     KASSERT(!name_match(".", name, namelen));
     KASSERT(!name_match("..", name, namelen));
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_unlink");
-    return -1;
+
+    long ino = s5_find_dirent(VNODE_TO_S5NODE(dir), name, namelen, NULL);
+    if (ino < 0)
+    {
+        return ino;
+    }
+
+    vnode_t *child = vget_locked(dir->vn_fs, (ino_t)ino);
+    KASSERT(child);
+
+    KASSERT(!S_ISDIR(child->vn_mode) && "handled at VFS level");
+
+    s5_remove_dirent(VNODE_TO_S5NODE(dir), name, namelen,
+                     VNODE_TO_S5NODE(child));
+
+    vput_locked(&child);
+    return 0;
 }
 
 /* Change the name or location of a file.
@@ -439,8 +578,67 @@ static long s5fs_rename(vnode_t *olddir, const char *oldname, size_t oldnamelen,
                         vnode_t *newdir, const char *newname,
                         size_t newnamelen)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_rename");
-    return -1;
+    KASSERT(S_ISDIR(olddir->vn_mode) && "should be handled at the VFS level");
+
+    if (!S_ISDIR(newdir->vn_mode))
+    {
+        return -ENOTDIR;
+    }
+
+    if (newnamelen >= S5_NAME_LEN)
+    {
+        return -ENAMETOOLONG;
+    }
+
+    long old_ino = s5_find_dirent(VNODE_TO_S5NODE(olddir), oldname,
+                                  oldnamelen, NULL);
+    if (old_ino < 0)
+    {
+        return old_ino;
+    }
+
+    vnode_t *old_child = vget_locked(olddir->vn_fs, (ino_t)old_ino);
+    KASSERT(old_child);
+
+    if (S_ISDIR(old_child->vn_mode))
+    {
+        vput_locked(&old_child);
+        return -EPERM;
+    }
+
+    long new_ino = s5_find_dirent(VNODE_TO_S5NODE(newdir), newname,
+                                  newnamelen, NULL);
+    if (new_ino != -ENOENT)
+    {
+        if (new_ino < 0)
+        {
+            vput_locked(&old_child);
+            return new_ino;
+        }
+
+        if (new_ino == old_ino)
+        {
+            vput_locked(&old_child);
+            return 0;
+        }
+
+        vput_locked(&old_child);
+        return -EEXIST;
+    }
+
+    long ret = s5_link(VNODE_TO_S5NODE(newdir), newname, newnamelen,
+                       VNODE_TO_S5NODE(old_child));
+    if (ret < 0)
+    {
+        vput_locked(&old_child);
+        return ret;
+    }
+
+    s5_remove_dirent(VNODE_TO_S5NODE(olddir), oldname, oldnamelen,
+                     VNODE_TO_S5NODE(old_child));
+
+    vput_locked(&old_child);
+    return 0;
 }
 
 /* Create a directory.
@@ -471,8 +669,54 @@ static long s5fs_mkdir(vnode_t *dir, const char *name, size_t namelen,
                        struct vnode **out)
 {
     KASSERT(S_ISDIR((dir)->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_mkdir");
-    return -1;
+
+    long ino = s5_alloc_inode(VNODE_TO_S5FS(dir), S5_TYPE_DIR, 0);
+    if (ino < 0)
+    {
+        return ino;
+    }
+
+    vnode_t *child = vget(dir->vn_fs, (ino_t)ino);
+    KASSERT(child);
+
+    vlock(child);
+
+    long ret = s5_link(VNODE_TO_S5NODE(child), ".", 1,
+                       VNODE_TO_S5NODE(child));
+    if (ret < 0)
+    {
+        vunlock(child);
+        vput(&child);
+        return ret;
+    }
+
+    ret = s5_link(VNODE_TO_S5NODE(child), "..", 2,
+                  VNODE_TO_S5NODE(dir));
+    if (ret < 0)
+    {
+        s5_remove_dirent(VNODE_TO_S5NODE(child), ".", 1,
+                         VNODE_TO_S5NODE(child));
+        vunlock(child);
+        vput(&child);
+        return ret;
+    }
+
+    ret = s5_link(VNODE_TO_S5NODE(dir), name, namelen,
+                  VNODE_TO_S5NODE(child));
+    if (ret < 0)
+    {
+        s5_remove_dirent(VNODE_TO_S5NODE(child), "..", 2,
+                         VNODE_TO_S5NODE(dir));
+        s5_remove_dirent(VNODE_TO_S5NODE(child), ".", 1,
+                         VNODE_TO_S5NODE(child));
+        vunlock(child);
+        vput(&child);
+        return ret;
+    }
+
+    vunlock(child);
+    *out = child;
+    return 0;
 }
 
 /* Remove a directory.
@@ -493,8 +737,37 @@ static long s5fs_rmdir(vnode_t *parent, const char *name, size_t namelen)
     KASSERT(!name_match(".", name, namelen));
     KASSERT(!name_match("..", name, namelen));
     KASSERT(S_ISDIR(parent->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_rmdir");
-    return -1;
+
+    long ino = s5_find_dirent(VNODE_TO_S5NODE(parent), name, namelen, NULL);
+    if (ino < 0)
+    {
+        return ino;
+    }
+
+    vnode_t *child = vget_locked(parent->vn_fs, (ino_t)ino);
+    KASSERT(child);
+
+    if (!S_ISDIR(child->vn_mode))
+    {
+        vput_locked(&child);
+        return -ENOTDIR;
+    }
+
+    if (child->vn_len != 2 * sizeof(s5_dirent_t))
+    {
+        vput_locked(&child);
+        return -ENOTEMPTY;
+    }
+
+    s5_remove_dirent(VNODE_TO_S5NODE(child), ".", 1,
+                     VNODE_TO_S5NODE(child));
+    s5_remove_dirent(VNODE_TO_S5NODE(child), "..", 2,
+                     VNODE_TO_S5NODE(parent));
+    s5_remove_dirent(VNODE_TO_S5NODE(parent), name, namelen,
+                     VNODE_TO_S5NODE(child));
+
+    vput_locked(&child);
+    return 0;
 }
 
 /* Read a directory entry.
@@ -516,8 +789,25 @@ static long s5fs_rmdir(vnode_t *parent, const char *name, size_t namelen)
 static long s5fs_readdir(vnode_t *vnode, size_t pos, struct dirent *d)
 {
     KASSERT(S_ISDIR(vnode->vn_mode) && "should be handled at the VFS level");
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_readdir");
-    return -1;
+    KASSERT(0 == pos % sizeof(s5_dirent_t));
+
+    s5_dirent_t s5_dirent;
+    ssize_t ret = s5_read_file(VNODE_TO_S5NODE(vnode), pos,
+                               (char *)&s5_dirent,
+                               sizeof(s5_dirent_t));
+    if (ret <= 0)
+    {
+        return ret;
+    }
+
+    KASSERT(ret == sizeof(s5_dirent_t));
+
+    d->d_ino = s5_dirent.s5d_inode;
+    d->d_off = 0;
+    strncpy(d->d_name, s5_dirent.s5d_name, NAME_LEN - 1);
+    d->d_name[NAME_LEN - 1] = '\0';
+
+    return sizeof(s5_dirent_t);
 }
 
 /* Get file status.
@@ -540,8 +830,25 @@ static long s5fs_readdir(vnode_t *vnode, size_t pos, struct dirent *d)
  */
 static long s5fs_stat(vnode_t *vnode, stat_t *ss)
 {
-    NOT_YET_IMPLEMENTED("S5FS: s5fs_stat");
-    return -1;
+    s5_node_t *sn = VNODE_TO_S5NODE(vnode);
+    s5fs_t *s5fs = VNODE_TO_S5FS(vnode);
+
+    memset(ss, 0, sizeof(stat_t));
+
+    ss->st_mode = vnode->vn_mode;
+    ss->st_ino = vnode->vn_vno;
+    ss->st_dev = s5fs->s5f_bdev->bd_id;
+    ss->st_nlink = sn->inode.s5_linkcount;
+    ss->st_size = vnode->vn_len;
+    ss->st_blksize = S5_BLOCK_SIZE;
+    ss->st_blocks = s5_inode_blocks(sn);
+
+    if (S_ISCHR(vnode->vn_mode) || S_ISBLK(vnode->vn_mode))
+    {
+        ss->st_rdev = vnode->vn_devid;
+    }
+
+    return 0;
 }
 
 /**
@@ -555,18 +862,20 @@ static long s5fs_stat(vnode_t *vnode, stat_t *ss)
  */
 static void s5fs_truncate_file(vnode_t *file)
 {
-    KASSERT(S_ISREG(file->vn_mode) && "This routine should only be called for regular files");
+    KASSERT(S_ISREG(file->vn_mode) &&
+            "This routine should only be called for regular files");
+
+    s5_node_t *sn = VNODE_TO_S5NODE(file);
+
+    /*
+     * The caller already holds the vnode lock.
+     * do_open() calls vlock(vn) before invoking truncate_file().
+     */
+    s5_remove_blocks(sn);
+
     file->vn_len = 0;
-    s5_node_t* s5_node = VNODE_TO_S5NODE(file); 
-    s5_inode_t* s5_inode = &s5_node->inode; 
-    // setting the size of the inode to be 0 as well 
-    s5_inode->s5_un.s5_size = 0; 
-    s5_node->dirtied_inode = 1; 
-    
-    // Call subroutine to free the blocks that were used 
-    vlock(file); 
-    s5_remove_blocks(s5_node);  
-    vunlock(file); 
+    sn->inode.s5_un.s5_size = 0;
+    sn->dirtied_inode = 1;
 }
 
 /*
